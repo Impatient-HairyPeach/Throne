@@ -5515,6 +5515,14 @@ Close without saving?</source>
         <translation>最快</translation>
     </message>
     <message>
+        <source>Leastload</source>
+        <translation>最稳定</translation>
+    </message>
+    <message>
+        <source>Prefers stability over raw speed: enables passive real-connection scoring, higher switch tolerance, and keeps existing connections uninterrupted.</source>
+        <translation>优先稳定性而非纯粹延迟：启用真实连接被动评分、更高切换容差，并在切换时保持现有连接不中断。</translation>
+    </message>
+    <message>
         <source>Use the fastest profile, or the highest tier that works.</source>
         <translation>使用最快的配置档，或者可用的最高层级。</translation>
     </message>
