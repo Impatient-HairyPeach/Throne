@@ -43,6 +43,9 @@ EditAutoSelector::EditAutoSelector(QWidget *parent) : QWidget(parent), ui(new Ui
                                   Qt::ToolTipRole);
 
     ui->strategy->addItem(tr("Fastest"), "latency");
+    ui->strategy->addItem(tr("Most stable (Least Load)"), "stable");
+    ui->strategy->setItemData(1, tr("Prefers stability over raw speed: enables passive real-connection scoring, higher switch tolerance, and keeps existing connections uninterrupted."),
+                              Qt::ToolTipRole);
     ui->strategy->addItem(tr("In priority order"), "priority");
     ui->tiers->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     ui->tiers->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);

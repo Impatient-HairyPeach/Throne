@@ -22,6 +22,7 @@ namespace Configs
         static constexpr int kDefaultBuildLimit = 300;
         static constexpr int kDefaultIntervalSec = 300;
         static constexpr int kDefaultToleranceMs = 300;
+        static constexpr int kStableMinToleranceMs = 500;
         static constexpr int kDefaultExpected = 3;
         static constexpr int kMinToleranceMs = 10;
         static constexpr int kMaxBuildLimit = 500;
@@ -58,7 +59,7 @@ namespace Configs
         bool balance = false;
         QString balanceMode = "rotate"; // "rotate" | "connection"
 
-        QString strategy = "latency"; // "latency" | "priority"
+        QString strategy = "latency"; // "latency" | "stable" | "priority"
 
         struct Tier {
             int gid = -1; // -1 = any tracked group
@@ -80,6 +81,8 @@ namespace Configs
         [[nodiscard]] int WatchIntervalSec() const { return std::min(kWatchIntervalSec, intervalSec); }
 
         [[nodiscard]] bool Prioritized() const { return strategy == "priority"; }
+
+        [[nodiscard]] bool Stable() const { return strategy == "stable"; }
 
         // Index tiers.size() names the members that match no tier.
         [[nodiscard]] QString TierLabel(int index) const;
@@ -204,7 +207,7 @@ namespace Configs
             if (toleranceMs < kMinToleranceMs) toleranceMs = kMinToleranceMs;
             if (maxRTTms < 0) maxRTTms = 0;
             if (balanceMode != "connection") balanceMode = "rotate";
-            if (strategy != "priority") strategy = "latency";
+            if (strategy != "priority" && strategy != "stable") strategy = "latency";
             for (auto &tier : tiers) {
                 if (tier.gid < -1) tier.gid = -1;
             }

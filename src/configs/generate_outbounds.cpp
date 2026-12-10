@@ -99,6 +99,8 @@ namespace Configs {
         struct SelectorGroupRequest
         {
             QString groupTag;
+            // Prefix for member outbound chains so multiple auto-selectors never collide on member tags.
+            QString memberPrefix = QString::fromLatin1(tags::poolChainPrefix);
             // Every member dials through this outbound; empty when they are dialed directly.
             QString upstreamTag;
             bool upstreamResolvesViaDns = false;
@@ -207,7 +209,7 @@ namespace Configs {
 
                 auto out = buildOutboundChain(ctx, {
                     .hopIDs = hopIDs,
-                    .prefix = hopTag(tags::poolChainPrefix, idx),
+                    .prefix = hopTag(req.memberPrefix, idx),
                     .singToXrayPort = singToXrayPort,
                     .xrayToSingPort = xrayToSingPort,
                     .xrayFullConfigPort = xrayFullConfigPort,
@@ -271,6 +273,7 @@ namespace Configs {
                 ctx.result->chainGroups << memberChainGroups;
             }
 
+            const bool stable = selector->Stable();
             QJsonObject groupObject{
                 {"type", "auto-selector"},
                 {"tag", groupTag},
@@ -281,10 +284,10 @@ namespace Configs {
                 {"watch_interval", Int2String(selector->WatchIntervalSec()) + "s"},
                 {"active_size", selector->ActiveSize()},
                 {"sampling", autoSelector::kSampling},
-                {"tolerance", selector->toleranceMs},
+                {"tolerance", stable ? std::max(selector->toleranceMs, autoSelector::kStableMinToleranceMs) : selector->toleranceMs},
                 {"expected", selector->expected},
                 {"dial_retries", autoSelector::kDialRetries},
-                {"interrupt_exist_connections", selector->interruptOnSwitch},
+                {"interrupt_exist_connections", stable ? false : selector->interruptOnSwitch},
             };
             if (!warm.isEmpty()) groupObject["warm"] = warm;
             if (!pinnedTag.isEmpty()) groupObject["pinned"] = pinnedTag;
@@ -295,7 +298,7 @@ namespace Configs {
                                                                              : selector->connectivityURL;
             if (!connectivityURL.isEmpty()) groupObject["connectivity_url"] = connectivityURL;
             if (viaUpstream) groupObject["upstream"] = req.upstreamTag;
-            if (selector->balance)
+            if (selector->balance && !stable)
             {
                 groupObject["balance"] = true;
                 groupObject["balance_mode"] = selector->balanceMode;
@@ -310,7 +313,7 @@ namespace Configs {
                 groupObject["failback_checks"] = autoSelector::kFailbackChecks;
                 groupObject["failback_delay"] = Int2String(autoSelector::kFailbackDelaySec) + "s";
             }
-            if (selector->passive)
+            if (selector->passive || stable)
                 groupObject["passive"] = QJsonObject{{"enabled", true}, {"site_memory", Int2String(autoSelector::kSiteMemoryMins) + "m"}};
             ctx.outbounds.append(groupObject);
             ctx.result->autoSelectors.append(info);
@@ -498,6 +501,19 @@ namespace Configs {
             const auto &groups = ctx.prerequisites.routing.routeOutboundGroups;
             auto ports = MkManyPorts(static_cast<int>(std::count_if(groups.cbegin(), groups.cend(), [](const auto& g) { return isXrayFullConfig(g.profile); })));
             for (const auto& routeGroup : groups) {
+                if (routeGroup.profile != nullptr && routeGroup.profile->type == "autoselector") {
+                    const QString tag = hopTag(tags::routeChainPrefix, routeSuffix);
+                    buildAutoSelectorGroup(ctx, routeGroup.profile, {
+                        .groupTag = tag,
+                        .memberPrefix = tag + QStringLiteral("-pool"),
+                        .memberTraffic = true,
+                        .outerGid = routeGroup.profile->gid,
+                    });
+                    if (!ctx.error.isEmpty()) return;
+                    ctx.result->outboundNames.insert(tag, profileDisplayName(routeGroup.profile));
+                    routeSuffix += static_cast<int>(routeGroup.hopIDs.size());
+                    continue;
+                }
                 const bool ownInstance = isXrayFullConfig(routeGroup.profile);
                 auto out = buildOutboundChain(ctx, {
                     .hopIDs = routeGroup.hopIDs,

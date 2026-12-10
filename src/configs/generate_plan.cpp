@@ -246,13 +246,11 @@ namespace Configs {
                     ctx.error = "Outbounds used in routing profile cannot use an extra core or be a custom full config";
                     return;
                 }
-                // Only rules saved before the editor refused selectors, or raw routes, get here.
-                if (neededEnt->type == "autoselector") {
-                    ctx.error = QCoreApplication::translate("Validation", "Autoselector profiles cannot be used as route rule outbound. They are inherently too heavy to be used as auxiliary outbounds.");
-                    return;
-                }
                 QList<int> hopIDs;
-                if (neededEnt->type == "chain") {
+                if (neededEnt->type == "autoselector") {
+                    if (proxyPathUsesXray(ctx, neededEnt)) ctx.proxyUsesXray = true;
+                    hopIDs = {item};
+                } else if (neededEnt->type == "chain") {
                     auto chain = neededEnt->Chain();
                     if (chain == nullptr || chain->list.isEmpty()) {
                         ctx.error = "Chain outbound in routing profile is empty or corrupted";
@@ -282,23 +280,25 @@ namespace Configs {
                     hopIDs = {item};
                 }
                 // Wrapped in its own group's landing/front, as when the profile is started on its own.
-                if (const auto group = dataManager->groupsRepo->GetGroup(neededEnt->gid); group != nullptr) {
-                    if (isXrayFullConfig(neededEnt) && (group->front_proxy_id >= 0 || group->landing_proxy_id >= 0)) {
-                        ctx.error = QCoreApplication::translate("Validation", "An Xray full config used in a routing rule cannot have a group front or landing proxy.");
-                        return;
-                    }
-                    for (const int proxyID : {group->landing_proxy_id, group->front_proxy_id}) {
-                        const auto proxyEnt = proxyID >= 0 ? getProfile(proxyID) : nullptr;
-                        if (proxyEnt == nullptr) continue;
-                        // No extra core starts for a route chain, and a full config would take over the shared Xray config.
-                        if ((proxyEnt->outbound != nullptr && proxyEnt->outbound->IsExtraCore()) || isCustomFullConfig(proxyEnt) || isXrayFullConfig(proxyEnt)) {
-                            ctx.error = QObject::tr("Group \"%1\" has a front or landing proxy that uses an extra core or is a full config, so its profiles cannot be routing rule outbounds").arg(group->name);
+                if (neededEnt->type != "autoselector") {
+                    if (const auto group = dataManager->groupsRepo->GetGroup(neededEnt->gid); group != nullptr) {
+                        if (isXrayFullConfig(neededEnt) && (group->front_proxy_id >= 0 || group->landing_proxy_id >= 0)) {
+                            ctx.error = QCoreApplication::translate("Validation", "An Xray full config used in a routing rule cannot have a group front or landing proxy.");
                             return;
                         }
-                        if (usesXrayCore(proxyEnt)) ctx.proxyUsesXray = true;
+                        for (const int proxyID : {group->landing_proxy_id, group->front_proxy_id}) {
+                            const auto proxyEnt = proxyID >= 0 ? getProfile(proxyID) : nullptr;
+                            if (proxyEnt == nullptr) continue;
+                            // No extra core starts for a route chain, and a full config would take over the shared Xray config.
+                            if ((proxyEnt->outbound != nullptr && proxyEnt->outbound->IsExtraCore()) || isCustomFullConfig(proxyEnt) || isXrayFullConfig(proxyEnt)) {
+                                ctx.error = QObject::tr("Group \"%1\" has a front or landing proxy that uses an extra core or is a full config, so its profiles cannot be routing rule outbounds").arg(group->name);
+                                return;
+                            }
+                            if (usesXrayCore(proxyEnt)) ctx.proxyUsesXray = true;
+                        }
+                        if (group->landing_proxy_id >= 0) hopIDs.prepend(group->landing_proxy_id);
+                        if (group->front_proxy_id >= 0) hopIDs.append(group->front_proxy_id);
                     }
-                    if (group->landing_proxy_id >= 0) hopIDs.prepend(group->landing_proxy_id);
-                    if (group->front_proxy_id >= 0) hopIDs.append(group->front_proxy_id);
                 }
                 preReqs.routing.outboundMap[item] = hopTag(tags::routeChainPrefix, suffix);
                 preReqs.routing.routeOutboundGroups << RoutingDeps::RouteOutboundGroup{hopIDs, neededEnt->type == "chain" ? neededEnt : nullptr, neededEnt};
