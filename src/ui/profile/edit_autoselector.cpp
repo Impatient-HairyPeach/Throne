@@ -82,7 +82,16 @@ EditAutoSelector::EditAutoSelector(QWidget *parent) : QWidget(parent), ui(new Ui
 
     connect(ui->strategy, &QComboBox::currentIndexChanged, this, [this] {
         updateStrategyControls();
-        if (!m_loading) resizeDialogToContent();
+        if (!m_loading) {
+            if (ui->strategy->currentData().toString() == "stable") {
+                if (ui->tolerance->value() < Configs::autoSelector::kStableMinToleranceMs)
+                    ui->tolerance->setValue(Configs::autoSelector::kStableMinToleranceMs);
+                ui->passive->setChecked(true);
+                ui->interrupt_on_switch->setChecked(false);
+                ui->balance->setChecked(false);
+            }
+            resizeDialogToContent();
+        }
         refreshPlanSummary();
     });
     connect(ui->tier_add, &QPushButton::clicked, this, [this] {

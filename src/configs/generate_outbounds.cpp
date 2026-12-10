@@ -273,7 +273,6 @@ namespace Configs {
                 ctx.result->chainGroups << memberChainGroups;
             }
 
-            const bool stable = selector->Stable();
             QJsonObject groupObject{
                 {"type", "auto-selector"},
                 {"tag", groupTag},
@@ -284,10 +283,10 @@ namespace Configs {
                 {"watch_interval", Int2String(selector->WatchIntervalSec()) + "s"},
                 {"active_size", selector->ActiveSize()},
                 {"sampling", autoSelector::kSampling},
-                {"tolerance", stable ? std::max(selector->toleranceMs, autoSelector::kStableMinToleranceMs) : selector->toleranceMs},
+                {"tolerance", selector->toleranceMs},
                 {"expected", selector->expected},
                 {"dial_retries", autoSelector::kDialRetries},
-                {"interrupt_exist_connections", stable ? false : selector->interruptOnSwitch},
+                {"interrupt_exist_connections", selector->interruptOnSwitch},
             };
             if (!warm.isEmpty()) groupObject["warm"] = warm;
             if (!pinnedTag.isEmpty()) groupObject["pinned"] = pinnedTag;
@@ -298,7 +297,7 @@ namespace Configs {
                                                                              : selector->connectivityURL;
             if (!connectivityURL.isEmpty()) groupObject["connectivity_url"] = connectivityURL;
             if (viaUpstream) groupObject["upstream"] = req.upstreamTag;
-            if (selector->balance && !stable)
+            if (selector->balance)
             {
                 groupObject["balance"] = true;
                 groupObject["balance_mode"] = selector->balanceMode;
@@ -313,7 +312,7 @@ namespace Configs {
                 groupObject["failback_checks"] = autoSelector::kFailbackChecks;
                 groupObject["failback_delay"] = Int2String(autoSelector::kFailbackDelaySec) + "s";
             }
-            if (selector->passive || stable)
+            if (selector->passive)
                 groupObject["passive"] = QJsonObject{{"enabled", true}, {"site_memory", Int2String(autoSelector::kSiteMemoryMins) + "m"}};
             ctx.outbounds.append(groupObject);
             ctx.result->autoSelectors.append(info);
