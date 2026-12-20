@@ -48,4 +48,4 @@ jobs:
             exit 0
           fi
           echo "Triggering build.yml to publish $UPSTREAM_TAG..."
-          gh workflow run build.yml -R "${{ github.repository }}" --ref dev -f tag="$UPSTREAM_TAG" -f publish=release
+          gh workflow run build.yml -R "${{ github.repository }}" --ref dev -f publish=release
