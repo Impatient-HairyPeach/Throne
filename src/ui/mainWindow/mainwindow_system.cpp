@@ -55,7 +55,6 @@
 #include "3rdparty/WinCommander.hpp"
 #include "include/sys/CoreElevation.hpp"
 #include "include/sys/windows/guihelper.h"
-#include "include/sys/windows/WinVersion.h"
 #endif
 
 void MainWindow::on_menu_basic_settings_triggered() {
@@ -258,9 +257,13 @@ bool MainWindow::StopVPNProcess() {
 }
 
 void MainWindow::show_startstop_menu() {
-    if (!Configs::dataManager->settingsRepo->kill_switch) return;
+    const bool running = runningSnapshot() != nullptr;
+    const bool killSwitch = Configs::dataManager->settingsRepo->kill_switch;
+    if (!running && !killSwitch) return;
     QMenu menu(this);
-    connect(menu.addAction(tr("Disable kill switch")), &QAction::triggered, this, [this] { confirm_disable_kill_switch(); });
+    if (running) menu.addAction(ui->actionGo_to_Running_Profile);
+    if (running && killSwitch) menu.addSeparator();
+    if (killSwitch) connect(menu.addAction(tr("Disable kill switch")), &QAction::triggered, this, [this] { confirm_disable_kill_switch(); });
     auto *button = ui->toolButton_startstop;
     menu.exec(button->mapToGlobal(QPoint(0, button->height())));
 }
@@ -413,15 +416,10 @@ void MainWindow::CheckUpdate() {
 #ifdef Q_OS_WIN
 #  ifdef Q_PROCESSOR_ARM_64
     search = "windows-arm64";
+#  elif defined(Q_OS_WIN64)
+    search = "windows64";
 #  else
-#    ifdef Q_OS_WIN64
-        if (WinVersion::IsBuildNumGreaterOrEqual(BuildNumber::Windows_10_1809))
-            search = "windows64";
-        else
-	        search = "windowslegacy64";
-#    else
-	    search = "windows32";
-#    endif
+    search = "windows32";
 #  endif
 #endif
 #ifdef Q_OS_LINUX

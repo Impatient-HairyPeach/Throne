@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mahdi-zarei/speedtest-go/speedtest"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/masque"
 	"github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
@@ -300,48 +301,55 @@ func tunnelEndpoints(i Box, tag string) []adapter.Endpoint {
 type tunnelHandshake struct {
 	updated  func() <-chan struct{}
 	snapshot func() (state string, failure string)
+	wait     func(ctx context.Context) error
 }
 
-// OpenVPN and OpenConnect refuse dials until their handshake completes; other tunnels hold them instead.
+// VPN endpoints and MASQUE IP refuse dials until their handshake completes; other tunnels hold them instead.
 func handshakeOf(endpoint adapter.Endpoint) *tunnelHandshake {
 	switch typed := endpoint.(type) {
-	case adapter.OpenVPNEndpoint:
+	case *masque.ClientEndpoint:
+		return &tunnelHandshake{wait: typed.WaitReady}
+	case adapter.VPNEndpoint:
 		return &tunnelHandshake{
 			updated: typed.StatusUpdated,
 			snapshot: func() (string, string) {
-				status := typed.OpenVPNStatus()
-				return status.State, status.Error
-			},
-		}
-	case adapter.OpenConnectEndpoint:
-		return &tunnelHandshake{
-			updated: typed.StatusUpdated,
-			snapshot: func() (string, string) {
-				status := typed.OpenConnectStatus()
-				return status.State, status.Error
+				status := typed.VPNStatus()
+				// IKEv2 and SSTP keep retrying through failed attempts; the last one explains a timeout.
+				if status.Error == "" {
+					return status.State(), status.LastError
+				}
+				return status.State(), status.Error
 			},
 		}
 	}
 	return nil
 }
 
-// Both protocols spell their states the same way.
 func (h *tunnelHandshake) await(ctx context.Context) error {
+	if h.wait != nil {
+		if err := h.wait(ctx); err != nil {
+			return fmt.Errorf("handshake: %w", err)
+		}
+		return nil
+	}
 	for {
 		// Subscribed before the snapshot, so a change in between still wakes us.
 		updated := h.updated()
 		state, failure := h.snapshot()
 		switch state {
-		case adapter.OpenVPNStateConnected:
+		case adapter.VPNStateConnected:
 			return nil
-		case adapter.OpenVPNStateError:
+		case adapter.VPNStateError:
 			return errors.New(failure)
-		case adapter.OpenVPNStateAuthPending:
+		case adapter.VPNStateAuthPending:
 			return errors.New("waiting for authentication")
 		}
 		select {
 		case <-updated:
 		case <-ctx.Done():
+			if failure != "" {
+				return fmt.Errorf("handshake: %w: %s", ctx.Err(), failure)
+			}
 			return fmt.Errorf("handshake: %w", ctx.Err())
 		}
 	}

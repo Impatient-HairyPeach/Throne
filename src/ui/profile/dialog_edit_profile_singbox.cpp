@@ -3,6 +3,7 @@
 #include "include/configs/common/utils.h"
 #include "include/database/DatabaseManager.h"
 #include "include/global/Utils.hpp"
+#include "include/ui/utils/GuiUtils.hpp"
 #include "include/ui/utils/ValidationForm.h"
 #include "include/ui/widget/MuxSettingsWidget.h"
 
@@ -12,27 +13,23 @@
 #include <climits>
 
 namespace {
-// Fragment combo items; Off is Configs::kTriStateOff.
-constexpr int kFragmentDefault = 0;
-constexpr int kFragmentHandshake = 1;
-constexpr int kFragmentRecords = 3;
-constexpr int kFragmentBoth = 4;
+// Fragment combo: Keep default, then AddTlsFragmentItems.
+constexpr int kFragmentKeepDefault = 0;
 
-int fragmentIndex(const Configs::TLS &tls) {
-    if (tls.fragment) return tls.record_fragment ? kFragmentBoth : kFragmentHandshake;
-    // Records also shows Keep Default plus records, which has no item of its own.
-    if (tls.record_fragment) return kFragmentRecords;
-    return tls.fragment_unspecified ? kFragmentDefault : Configs::kTriStateOff;
-}
-
-bool recordFragment(int index) {
-    return index == kFragmentRecords || index == kFragmentBoth;
+int fragmentIndex(const QComboBox *combo, const Configs::TLS &tls) {
+    if (tls.fragment_unspecified) return kFragmentKeepDefault;
+    for (int i = kFragmentKeepDefault + 1; i < combo->count(); i++) {
+        if (combo->itemData(i).toString() == tls.fragment_method) return i;
+    }
+    return kFragmentKeepDefault + 1;
 }
 }
 
 void DialogEditProfile::setupSingboxStream() {
     network_title_base = ui->network_box->title();
     ui->utlsFingerprint->addItems(Configs::tlsFingerprints);
+    ui->fragment->addItem(tr("Keep default"));
+    AddTlsFragmentItems(ui->fragment);
 
     connect(ui->network, &QComboBox::currentTextChanged, this, [this] { relayout(); });
     connect(ui->security, &QComboBox::currentTextChanged, this, [this] { relayout(); });
@@ -49,24 +46,11 @@ QString DialogEditProfile::ownTlsSpoof() {
     return Configs::Checks::OwnSpoofOn(tls->spoof, tls->getSpoofState()) ? tls->spoof.trimmed() : QString();
 }
 
-bool DialogEditProfile::singboxTlsFragmentOn() {
-    if (ent == nullptr || ent->outbound->LimitedTLS()) return false;
-    const auto &settings = *Configs::dataManager->settingsRepo;
-    const int index = ui->fragment->currentIndex();
-    // An unchanged combo keeps the loaded fields, so Records may still carry Keep Default.
-    const bool keepDefault = index == fragmentLoadedIndex ? ent->outbound->GetTLS()->fragment_unspecified : index == kFragmentDefault;
-    const bool on = index == kFragmentHandshake || index == kFragmentBoth || (keepDefault && settings.fragment_default_on);
-    // Build emits the TLS-level fragment only for the non-custom implementation.
-    return on && settings.fragment_implementation != "custom";
-}
-
-bool DialogEditProfile::singboxUtlsActive() {
-    if (ent == nullptr || ent->outbound->LimitedTLS()) return false;
-    if (!ui->reality_pbk->text().trimmed().isEmpty()) return true;
-    if (!ent->outbound->GetTLS()->utls->supported) return false;
-    auto fingerprint = ui->utlsFingerprint->currentText().trimmed();
-    if (fingerprint.isEmpty()) fingerprint = Configs::dataManager->settingsRepo->utlsFingerprint.trimmed();
-    return !fingerprint.isEmpty() && fingerprint != Configs::tlsUnsafeFingerprint;
+QString DialogEditProfile::singboxFragmentMethod() {
+    if (ent == nullptr || !ent->outbound->HasTLS() || ui->security->currentText() != "tls") return {};
+    if (ui->fragment->currentIndex() != kFragmentKeepDefault) return ui->fragment->currentData().toString();
+    const auto &preset = Configs::dataManager->settingsRepo->fragment_default_method;
+    return Configs::tlsFragmentMethods.contains(preset) ? preset : QString();
 }
 
 void DialogEditProfile::bindSingboxStream() {
@@ -97,6 +81,7 @@ void DialogEditProfile::bindSingboxStream() {
     }, nullptr, Severity::Warning);
 
     form->bind(ui->sni, Checks::ServerName).warning();
+    form->bind(ui->handshake_timeout, Validation::Rules::Duration());
     form->bind(ui->utlsFingerprint, Checks::SingBoxFingerprint);
     form->bind(ui->cipher_suites, Checks::SingBoxCipherSuites);
     form->bind(ui->reality_pbk, [](const QString &text) { return Checks::RealityPublicKey(text); });
@@ -127,9 +112,9 @@ void DialogEditProfile::bindSingboxStream() {
         return Checks::SpoofServerName(ownTlsSpoof(), sni.isEmpty() ? ui->address->text().remove(' ') : sni,
                                        ent->outbound->GetTLS()->disable_sni);
     });
-    form->addRule({ui->utlsFingerprint, ui->fragment}, [this] {
-        return Checks::SpoofIgnored(!ownTlsSpoof().isEmpty(), singboxUtlsActive(), singboxTlsFragmentOn(),
-                                    recordFragment(ui->fragment->currentIndex()));
+    form->addRule({ui->fragment}, [this] {
+        if (!ent->outbound->dialFields->tcp_fast_open || singboxFragmentMethod() != Configs::tlsFragmentDisorder) return QString();
+        return tr("TCP Fast Open is ignored while TLS fragment is Disorder.");
     }, nullptr, Severity::Warning);
 }
 
@@ -154,7 +139,8 @@ void DialogEditProfile::loadSingboxStream() {
         CACHE.certificate = tls->certificate;
         ui->sni->setText(tls->server_name);
         ui->alpn->setText(tls->alpn.join(","));
-        fragmentLoadedIndex = fragmentIndex(*tls);
+        ui->handshake_timeout->setText(tls->handshake_timeout);
+        fragmentLoadedIndex = fragmentIndex(ui->fragment, *tls);
         ui->fragment->setCurrentIndex(fragmentLoadedIndex);
         if (!tls->utls->supported || outbound->LimitedTLS()) {
             ui->utlsFingerprint->setCurrentText("");
@@ -193,10 +179,10 @@ void DialogEditProfile::saveSingboxStream() {
         tls->certificate = CACHE.certificate;
         tls->server_name = ui->sni->text().trimmed();
         tls->alpn = SplitAndTrim(ui->alpn->text(), ",", false);
+        tls->handshake_timeout = ui->handshake_timeout->text().trimmed();
         if (const int fragment = ui->fragment->currentIndex(); fragment != fragmentLoadedIndex) {
-            tls->fragment = fragment == kFragmentHandshake || fragment == kFragmentBoth;
-            tls->fragment_unspecified = fragment == kFragmentDefault;
-            tls->record_fragment = recordFragment(fragment);
+            tls->fragment_unspecified = fragment == kFragmentKeepDefault;
+            tls->fragment_method = tls->fragment_unspecified ? QString() : ui->fragment->currentData().toString();
         }
         tls->utls->fingerPrint = ui->utlsFingerprint->currentText().trimmed();
         tls->utls->enabled = !tls->utls->fingerPrint.isEmpty();
@@ -257,13 +243,19 @@ void DialogEditProfile::updateTlsControlsEnabled() {
     // QUIC dials through qtls, which cannot use a uTLS or Reality config.
     const bool quic = innerEditor->usesQuic();
     const bool utls = !limited && !quic && outbound->GetTLS()->utls->supported;
-    const bool reality = !limited && !quic && ent->type != "masque";
+    const bool masque = ent->type == "masque" || ent->type == "masque-client";
+    const bool reality = !limited && !quic && !masque;
     // Limited-TLS outbounds only get the dialer-level ("custom") fragment, which splits the handshake only.
     const bool fragment = !limited || Configs::dataManager->settingsRepo->fragment_implementation == "custom";
 
     for (QWidget *w: std::initializer_list<QWidget *>{ui->alpn_l, ui->alpn, ui->insecure}) {
         w->setEnabled(!limited);
     }
+    // QUIC handshakes ignore it, except MASQUE's; the v2ray QUIC transport's too.
+    const bool quicTransport = outbound->HasTransport() && ui->network->currentText() == "quic";
+    const bool handshakeTimeout = !limited && !quicTransport && (masque || (!quic && !outbound->HasQUIC()));
+    ui->handshake_timeout_l->setEnabled(handshakeTimeout);
+    ui->handshake_timeout->setEnabled(handshakeTimeout);
     for (QWidget *w: std::initializer_list<QWidget *>{ui->reality_pbk_l, ui->reality_pbk, ui->reality_sid_l, ui->reality_sid}) {
         w->setEnabled(reality);
     }
@@ -275,7 +267,9 @@ void DialogEditProfile::updateTlsControlsEnabled() {
     ui->fragment_l->setEnabled(fragment);
     ui->fragment->setEnabled(fragment);
     if (auto *model = qobject_cast<QStandardItemModel *>(ui->fragment->model())) {
-        for (const int index: {kFragmentRecords, kFragmentBoth}) model->item(index)->setEnabled(!limited);
+        for (const auto &method: {Configs::tlsFragmentDisorder, Configs::tlsFragmentRecord}) {
+            if (auto *item = model->item(ui->fragment->findData(method))) item->setEnabled(!limited);
+        }
     }
 }
 

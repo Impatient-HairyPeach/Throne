@@ -14,6 +14,38 @@ namespace Configs {
             if (password.isEmpty() || !username.isEmpty()) return {};
             return QCoreApplication::translate("Validation", "Enter a user name too; without one the password is not sent.");
         }
+
+        QString HttpVersion(int version, bool disableFallback, bool tls, bool pathOrHost)
+        {
+            if (version == 3 && !tls) return QCoreApplication::translate("Validation", "HTTP/3 needs TLS.");
+            if (version == 2 && disableFallback && !tls) return QCoreApplication::translate("Validation", "HTTP/2 without fallback needs TLS.");
+            if (version >= 2 && pathOrHost) return QCoreApplication::translate("Validation", "A path or Host header works only with HTTP/1.1.");
+            return {};
+        }
+
+        QString Http3Utls(bool utls)
+        {
+            return utls ? QCoreApplication::translate("Validation", "uTLS is not used with HTTP/3.") : QString();
+        }
+
+        QString HttpRotationVersion(int version, const QString &interval)
+        {
+            const auto ns = Validation::ParseDurationNs(interval);
+            if (version != 1 || !ns || *ns == 0) return {};
+            return QCoreApplication::translate("Validation", "Connection rotation needs HTTP/2 or HTTP/3.");
+        }
+    }
+
+    namespace {
+        const QStringList kHttpVersions = {"0", "1", "2", "3"};
+    }
+
+    bool http::HasHostHeader() const
+    {
+        for (qsizetype i = 0; i + 1 < headers.size(); i += 2) {
+            if (headers[i].compare(QLatin1String("host"), Qt::CaseInsensitive) == 0) return true;
+        }
+        return false;
     }
 
     bool http::ParseFromLink(const QString& link)
@@ -66,6 +98,15 @@ namespace Configs {
         if (object.contains("password")) password = object["password"].toString();
         if (object.contains("path")) path = object["path"].toString();
         if (object.contains("headers") && object["headers"].isObject()) headers = jsonObjectToQStringList(object["headers"].toObject());
+        if (object.contains("version")) {
+            const auto value = QString::number(object["version"].toInt());
+            if (!ParseDiag::Active() || AcceptOptional("version", Validation::OneOf(value, kHttpVersions), value)) version = value.toInt();
+        }
+        if (object.contains("disable_version_fallback")) disable_version_fallback = object["disable_version_fallback"].toBool();
+        if (object.contains("connection_rotation_interval")) {
+            const auto value = object["connection_rotation_interval"].toString().trimmed();
+            if (!ParseDiag::Active() || AcceptOptional("connection_rotation_interval", Validation::Duration(value), value)) connection_rotation_interval = value;
+        }
         if (object.contains("tls")) tls->ParseFromJson(object["tls"].toObject());
         return true;
     }
@@ -111,6 +152,9 @@ namespace Configs {
         if (!password.isEmpty()) object["password"] = password;
         if (!path.isEmpty()) object["path"] = path;
         if (auto headerObj = qStringListToJsonObject(headers); !headerObj.isEmpty()) object["headers"] = headerObj;
+        if (version != 0) object["version"] = version;
+        if (disable_version_fallback) object["disable_version_fallback"] = true;
+        if (!connection_rotation_interval.isEmpty()) object["connection_rotation_interval"] = connection_rotation_interval;
         if (auto tlsObj = tls->ExportToJson(); !tlsObj.isEmpty()) object["tls"] = tlsObj;
         return object;
     }
@@ -125,9 +169,18 @@ namespace Configs {
         if (!password.isEmpty()) object["password"] = password;
         if (!path.isEmpty()) object["path"] = path;
         if (auto headerObj = qStringListToJsonObject(headers); !headerObj.isEmpty()) object["headers"] = headerObj;
+        if (version != 0) object["version"] = version;
+        if (disable_version_fallback) object["disable_version_fallback"] = true;
+        if (!connection_rotation_interval.isEmpty() && version != 1) object["connection_rotation_interval"] = connection_rotation_interval;
         const auto tlsResult = tls->Build();
         if (!tlsResult.error.isEmpty()) return {{}, tlsResult.error};
-        if (!tlsResult.object.isEmpty()) object["tls"] = tlsResult.object;
+        auto tlsObject = tlsResult.object;
+        // HTTP/3 dials through qtls, which refuses a uTLS or REALITY config on every connection.
+        if (version == 3) {
+            tlsObject.remove("utls");
+            tlsObject.remove("reality");
+        }
+        if (!tlsObject.isEmpty()) object["tls"] = tlsObject;
         return {object, ""};
     }
 
@@ -141,6 +194,18 @@ namespace Configs {
         outbound::Validate(issues);
         if (auto message = Checks::HttpAuth(username, password); !message.isEmpty())
             issues.append({Validation::Severity::Warning, "password", message});
+        const auto versionText = QString::number(version);
+        if (auto message = Validation::OneOf(versionText, kHttpVersions); !message.isEmpty())
+            issues.append({Validation::Severity::Error, "version", message, versionText});
+        if (auto message = Checks::HttpVersion(version, disable_version_fallback, tls->enabled, !path.isEmpty() || HasHostHeader()); !message.isEmpty())
+            issues.append({Validation::Severity::Error, "version", message, versionText});
+        if (auto message = Validation::Duration(connection_rotation_interval); !message.isEmpty())
+            issues.append({Validation::Severity::Error, "connection_rotation_interval", message, connection_rotation_interval});
+        // Build leaves it out for HTTP/1.1, so an import keeps the profile; the editor refuses it.
+        else if (auto versionMessage = Checks::HttpRotationVersion(version, connection_rotation_interval); !versionMessage.isEmpty())
+            issues.append({Validation::Severity::Warning, "connection_rotation_interval", versionMessage, connection_rotation_interval});
+        if (auto message = Checks::Http3Utls(version == 3 && tls->utls->enabled && !tls->utls->fingerPrint.isEmpty()); !message.isEmpty())
+            issues.append({Validation::Severity::Warning, "tls.utls.fingerprint", message, tls->utls->fingerPrint});
     }
 }
 

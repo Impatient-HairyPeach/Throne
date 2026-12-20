@@ -242,6 +242,7 @@ void MainWindow::setupConnectionList()
     // A single click already toggles a process row; QTreeView's own double-click toggle would undo it.
     ui->connections->setExpandsOnDoubleClick(false);
 
+    m_processesExpandedByDefault = Configs::dataManager->settingsRepo->connection_groups_expanded;
     refreshConnectionIcons();
     restoreConnectionSort();
     setupConnectionSortMenu();
@@ -320,6 +321,7 @@ void MainWindow::setupConnectionFilter()
     auto* btnFilter = new QToolButton(this);
     btnFilter->setIcon(ThemedIcon(QStringLiteral("funnel")));
     btnFilter->setToolTip(tr("Enable Filter"));
+    btnFilter->setAccessibleName(tr("Filter connections"));
     btnFilter->setCheckable(true);
     connect(btnFilter, &QToolButton::toggled, connectionFilterHeader, &ConnectionsFilterHeader::setFiltersVisible);
     connect(connectionFilterHeader, &ConnectionsFilterHeader::closeRequested, btnFilter, [btnFilter] { btnFilter->setChecked(false); });
@@ -330,6 +332,7 @@ void MainWindow::setupConnectionFilter()
     connectionCloseAllButton = new QToolButton(this);
     connectionCloseAllButton->setIcon(connectionCloseIcon);
     connectionCloseAllButton->setToolTip(tr("Close every connection listed below"));
+    connectionCloseAllButton->setAccessibleName(connectionCloseAllButton->toolTip());
     connect(connectionCloseAllButton, &QToolButton::clicked, this, [this] { closeConnections(listedConnectionIds()); });
 
     auto buttonGroup = [this](std::initializer_list<QWidget*> buttons) {
@@ -343,6 +346,7 @@ void MainWindow::setupConnectionFilter()
     auto* graphOptionsButton = new QToolButton(this);
     graphOptionsButton->setIcon(ThemedIcon(QStringLiteral("settings")));
     graphOptionsButton->setToolTip(tr("Graph options"));
+    graphOptionsButton->setAccessibleName(graphOptionsButton->toolTip());
     connect(graphOptionsButton, &QToolButton::clicked, this, &MainWindow::show_traffic_graph_options);
 
     auto* connectionButtons = buttonGroup({btnFilter, connectionExpandButton, connectionCloseAllButton});
@@ -512,6 +516,11 @@ void MainWindow::setConnectionGroupsExpanded(bool expanded)
     // Also decides how processes that show up later start out, until one is toggled by hand.
     m_processesExpandedByDefault = expanded;
     m_processExpanded.clear();
+    auto* settings = Configs::dataManager->settingsRepo.get();
+    if (settings->connection_groups_expanded != expanded) {
+        settings->connection_groups_expanded = expanded;
+        settings->Save();
+    }
     {
         const QSignalBlocker blocker(ui->connections);
         if (expanded) ui->connections->expandAll();
@@ -535,7 +544,9 @@ void MainWindow::syncConnectionExpandButton()
     if (connectionExpandButton == nullptr) return;
     const bool expanded = connectionGroupsExpanded();
     connectionExpandButton->setIcon(expanded ? connectionCollapseIcon : connectionExpandIcon);
-    connectionExpandButton->setToolTip(expanded ? tr("Collapse all") : tr("Expand all"));
+    const QString label = expanded ? tr("Collapse all") : tr("Expand all");
+    connectionExpandButton->setToolTip(label);
+    connectionExpandButton->setAccessibleName(label);
 }
 
 QString MainWindow::routeRuleAppendBlocker() const
@@ -549,7 +560,7 @@ QString MainWindow::routeRuleAppendBlocker() const
     if (const auto owner = dm->groupsRepo->GetGroup(currentRoute->source_gid); owner != nullptr && owner->import_sub_route)
         return tr("The current routing profile is updated by the subscription \"%1\".").arg(owner->name);
     if (Engine::IsBeingEdited(Engine::EditTarget::Routes, currentRoute->id))
-        return tr("Routing Settings is open; close it and try again.");
+        return tr("Network Settings is open; close it and try again.");
     return {};
 }
 

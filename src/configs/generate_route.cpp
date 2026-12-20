@@ -277,22 +277,35 @@ namespace Configs {
 
         // --------------------------------------------------------------- route
 
+        // Release packages ship the presets' built-in rule-sets (script/fetch_rulesets.sh); the core loads one only while it has no cached copy.
+        QString bundledRuleSet(const QString &tag) {
+            if (rule_set_list_url(tag).isEmpty()) return {};
+#ifdef Q_OS_MACOS
+            const QFileInfo file(QCoreApplication::applicationDirPath() + "/../Resources/rule-sets/" + tag + ".srs");
+#else
+            const QFileInfo file(QCoreApplication::applicationDirPath() + "/rule-sets/" + tag + ".srs");
+#endif
+            return file.isFile() ? file.absoluteFilePath() : QString();
+        }
+
         QJsonArray buildRuleSetArray(const BuildContext &ctx) {
             QJsonArray ruleSetArray;
             const auto remoteRuleSet = [](const QString &tag, const QString &url) {
                 const QString format = rule_set_url_format(url);
-                return QJsonObject{
+                QJsonObject ruleSet{
                     {"type", "remote"},
                     {"tag", tag},
                     {"format", format.isEmpty() ? QStringLiteral("binary") : format},
                     {"url", url},
                 };
+                if (const auto snapshot = bundledRuleSet(tag); !snapshot.isEmpty()) ruleSet["initial_path"] = snapshot;
+                return ruleSet;
             };
             const auto &sets = ctx.prerequisites.routing.ruleSets;
             for (const auto &[tag, url] : sets) ruleSetArray += remoteRuleSet(tag, url);
 
             const bool adblockDefined = std::any_of(sets.cbegin(), sets.cend(), [](const auto &set) { return set.first == tags::adblockRuleSet; });
-            if (dataManager->settingsRepo->adblock_enable && !adblockDefined) {
+            if (ctx.prerequisites.routing.adblock && !adblockDefined) {
                 ruleSetArray += remoteRuleSet(tags::adblockRuleSet, get_jsdelivr_link(adblockRuleSetUrl));
             }
 
@@ -306,6 +319,27 @@ namespace Configs {
             return ruleSetArray;
         }
 
+        // Names the client the core used implicitly before 1.14: remote rule-sets download through the default outbound.
+        void addDefaultHttpClient(BuildContext &ctx, QJsonObject &route, const QString &finalTag) {
+            const auto ruleSets = route.value("rule_set").toArray();
+            const bool needed = std::any_of(ruleSets.cbegin(), ruleSets.cend(), [](const QJsonValue &rs) {
+                const auto obj = rs.toObject();
+                return obj.value("type").toString() == "remote" && !obj.contains("http_client");
+            });
+            if (!needed) return;
+            auto clients = ctx.result->coreConfig.value("http_clients").toArray();
+            const bool tagTaken = std::any_of(clients.cbegin(), clients.cend(),
+                                              [](const QJsonValue &c) { return c.toObject().value("tag").toString() == tags::httpDefault; });
+            if (!tagTaken) {
+                QJsonObject client{{"tag", tags::httpDefault}};
+                // The core refuses a detour to an empty direct outbound; without one it dials direct anyway.
+                if (finalTag != tags::direct) client["detour"] = finalTag;
+                clients.append(client);
+                ctx.result->coreConfig["http_clients"] = clients;
+            }
+            if (!route.contains("default_http_client")) route["default_http_client"] = tags::httpDefault;
+        }
+
     } // namespace
 
     namespace gen {
@@ -314,7 +348,7 @@ namespace Configs {
             const auto &settings = *dataManager->settingsRepo;
             auto routeChain = dataManager->routesRepo->GetRouteProfile(ctx.routeId);
             if (routeChain == nullptr) {
-                ctx.error = "Routing profile does not exist, try resetting the routing profile in Routing Settings";
+                ctx.error = "Routing profile does not exist, try resetting the routing profile in Network Settings";
                 return;
             }
             routeChain = std::make_shared<RouteProfile>(*routeChain);
@@ -498,6 +532,7 @@ namespace Configs {
             QJsonObject route = routeChain->isRaw ? rawRouteObj : QJsonObject{};
             route["rules"] = routeRules;
             route["rule_set"] = ruleSetArray;
+            addDefaultHttpClient(ctx, route, finalTag);
             if (routeChain->isRaw) {
                 if (!route.contains("final")) route["final"] = tags::proxy;
             } else {
@@ -506,7 +541,9 @@ namespace Configs {
             if (settings.enable_stats && !route.contains("find_process"))  route["find_process"] = true;
             if (!route.contains("default_domain_resolver"))
                 route["default_domain_resolver"] = directDomainResolver();
-            if (settings.spmode_vpn && !route.contains("auto_detect_interface")) route["auto_detect_interface"] = true;
+            // auto_redirect's output mark already keeps the core off the Tun; a NIC bind would cut off routes via other interfaces (#2274).
+            const bool bindDefaultInterface = ctx.os != Linux || !settings.vpn_auto_redirect || settings.vpn_force_auto_detect_interface;
+            if (settings.spmode_vpn && bindDefaultInterface && !route.contains("auto_detect_interface")) route["auto_detect_interface"] = true;
 
             ctx.result->coreConfig["route"] = route;
         }

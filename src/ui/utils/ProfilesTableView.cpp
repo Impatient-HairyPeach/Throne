@@ -1,4 +1,5 @@
 #include "include/ui/utils/ProfilesTableView.h"
+#include "include/ui/utils/ProfilesTableMotion.h"
 #include "include/ui/utils/ProfilesTableVerticalHeader.h"
 #include "include/ui/utils/ProfilesTableFilterHeader.h"
 #include "include/ui/utils/ProfilesFilterProxyModel.h"
@@ -7,11 +8,14 @@
 #include "include/ui/utils/ItemViewFit.h"
 #include "include/ui/setting/ThemeManager.hpp"
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QDragMoveEvent>
+#include <QElapsedTimer>
 #include <QHeaderView>
 #include <QHelpEvent>
 #include <QKeyEvent>
 #include <QMimeData>
+#include <QPaintEvent>
 #include <QPainter>
 #include <QStyledItemDelegate>
 #include <QToolTip>
@@ -33,12 +37,21 @@ namespace {
         return profilesTableCellStyle(cell)->subElementRect(QStyle::SE_ItemViewItemDecoration, &cell, cell.widget);
     }
 
+    QPalette::ColorRole profilesTableInkRole(const QStyleOptionViewItem &cell) {
+        return cell.state & QStyle::State_Selected && !themeManager()->softTableSelection() ? QPalette::HighlightedText : QPalette::Text;
+    }
+
     // QStyleSheetStyle drops Qt::BackgroundRole once a sheet's ::item rule draws, as the feiyang themes' does.
     class RowBackgroundDelegate : public QStyledItemDelegate {
     public:
-        using QStyledItemDelegate::QStyledItemDelegate;
+        RowBackgroundDelegate(const ProfilesTableMotion *motion, QObject *parent)
+            : QStyledItemDelegate(parent), m_motion(motion) {}
 
         void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+            if (m_motion->paintsCells()) {
+                paintMoving(painter, option, index);
+                return;
+            }
             if (const QVariant fill = index.data(Qt::BackgroundRole); fill.canConvert<QBrush>()) {
                 painter->fillRect(option.rect, qvariant_cast<QBrush>(fill));
             }
@@ -76,7 +89,74 @@ namespace {
             return QStyledItemDelegate::helpEvent(event, view, option, index);
         }
 
+    protected:
+        // Also feeds sizeHint and the column fit, so it changes no text: pending cells blank theirs in paint.
+        void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override {
+            if (!m_motion->looksFading()) {
+                QStyledItemDelegate::initStyleOption(option, index);
+                return;
+            }
+            // Read before the base copies ForegroundRole into Text.
+            const QColor viewText = option->palette.color(QPalette::Text);
+            QStyledItemDelegate::initStyleOption(option, index);
+            const qreal look = m_motion->fadingLook(index.data(ProfilesTableModel::ProfileIdRole).toInt());
+            if (look < 0) return;
+            const QVariant idle = index.data(ProfilesTableModel::IdleForegroundRole);
+            const QVariant running = index.data(ProfilesTableModel::RunningForegroundRole);
+            option->palette.setColor(QPalette::Text, ProfilesTableMotion::mixed(idle.isValid() ? idle.value<QColor>() : viewText,
+                                                                                running.isValid() ? running.value<QColor>() : viewText, look));
+        }
+
     private:
+        void paintMoving(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const {
+            const auto state = m_motion->cellState(index.data(ProfilesTableModel::ProfileIdRole).toInt(), index.column());
+            const ThemeTokens &tokens = themeManager()->tokens;
+            if (state.look >= 0 && tokens.runningRow.isValid()) {
+                // On a stylesheet theme the running fill fades over the row's own.
+                if (index.data(ProfilesTableModel::PinnedRole).toBool()) painter->fillRect(option.rect, tokens.pinnedRow);
+                if (state.look > 0) {
+                    painter->fillRect(option.rect, ProfilesTableMotion::withAlpha(tokens.runningRow, tokens.runningRow.alphaF() * state.look));
+                }
+            } else if (const QVariant fill = index.data(Qt::BackgroundRole); fill.canConvert<QBrush>()) {
+                painter->fillRect(option.rect, qvariant_cast<QBrush>(fill));
+            }
+            if (state.flash >= 0) {
+                const QVariant color = index.data(Qt::ForegroundRole);
+                const qreal fade = 1 - state.flash;
+                painter->fillRect(option.rect, ProfilesTableMotion::withAlpha(color.isValid() ? color.value<QColor>() : tokens.accent, 0.32 * fade * fade));
+            }
+            if (state.pending) {
+                QStyleOptionViewItem cell(option);
+                initStyleOption(&cell, index);
+                cell.text.clear();
+                profilesTableCellStyle(option)->drawControl(QStyle::CE_ItemViewItem, &cell, painter, option.widget);
+                // The view's own text colour: initStyleOption put the latency colour into the cell's.
+                const QColor ink = option.palette.color(profilesTableInkRole(option));
+                ProfilesTableMotion::paintSpinner(painter, ProfilesTableMotion::spinnerCenter(option.rect), m_motion->spinnerAngle(),
+                                                  ProfilesTableMotion::withAlpha(ink, ink.alphaF() * 0.6));
+            } else if (const auto items = profilesTableServiceItems(index); !items.isEmpty()) {
+                paintWithServices(painter, option, index, items);
+            } else if (!paintSpeed(painter, option, index)) {
+                if (state.flash < 0) {
+                    QStyledItemDelegate::paint(painter, option, index);
+                } else {
+                    // A fresh result fades in over the flash's first quarter.
+                    QStyleOptionViewItem cell(option);
+                    initStyleOption(&cell, index);
+                    const qreal hidden = 1 - std::min<qreal>(1, state.flash / 0.25);
+                    const qreal reveal = 1 - hidden * hidden * hidden;
+                    for (const QPalette::ColorRole role : {QPalette::Text, QPalette::HighlightedText}) {
+                        const QColor ink = cell.palette.color(role);
+                        cell.palette.setColor(role, ProfilesTableMotion::withAlpha(ink, ink.alphaF() * reveal));
+                    }
+                    profilesTableCellStyle(option)->drawControl(QStyle::CE_ItemViewItem, &cell, painter, option.widget);
+                }
+            }
+            if (ProfilesTableModel::endsPinnedBlock(index)) {
+                painter->fillRect(QRect(option.rect.left(), option.rect.bottom() - 1, option.rect.width(), 2), tokens.muted);
+            }
+        }
+
         // The strip rides as an empty trailing decoration, so the style lays out, aligns and elides the text in what is left.
         QStyleOptionViewItem serviceCell(const QStyleOptionViewItem &option, const QModelIndex &index, qsizetype count) const {
             QStyleOptionViewItem cell(option);
@@ -98,11 +178,10 @@ namespace {
             const auto group = !(option.state & QStyle::State_Enabled) ? QPalette::Disabled
                                : option.state & QStyle::State_Active   ? QPalette::Active
                                                                        : QPalette::Inactive;
-            const auto role = option.state & QStyle::State_Selected ? QPalette::HighlightedText : QPalette::Text;
             painter->save();
             painter->setClipRect(option.rect, Qt::IntersectClip);
             ServiceIcons::PaintStrip(painter, profilesTableServiceArea(cell), items, kProfilesTableServiceIconSize,
-                                     option.palette.color(group, role));
+                                     option.palette.color(group, profilesTableInkRole(option)));
             painter->restore();
         }
 
@@ -150,6 +229,8 @@ namespace {
             painter->restore();
             return true;
         }
+
+        const ProfilesTableMotion *m_motion;
     };
 }
 
@@ -161,12 +242,21 @@ ProfilesTableView::ProfilesTableView(QWidget *parent)
     setDragEnabled(true);
     setAcceptDrops(true);
     setDefaultDropAction(Qt::MoveAction);
-    setItemDelegate(new RowBackgroundDelegate(this));
+    m_motion = new ProfilesTableMotion(this);
+    setItemDelegate(new RowBackgroundDelegate(m_motion, this));
 
     m_verticalHeader = new ProfilesTableVerticalHeader(this);
+    m_verticalHeader->setMotion(m_motion);
     setVerticalHeader(m_verticalHeader);
     m_filterHeader = new ProfilesTableFilterHeader(this);
     setHorizontalHeader(m_filterHeader);
+}
+
+ProfilesTableView::~ProfilesTableView() {
+    // It calls back into the view and its headers, so it goes before they do.
+    m_verticalHeader->setMotion(nullptr);
+    delete m_motion;
+    m_motion = nullptr;
 }
 
 void ProfilesTableView::setModel(QAbstractItemModel *model) {
@@ -175,6 +265,8 @@ void ProfilesTableView::setModel(QAbstractItemModel *model) {
     auto *pm = m_filterProxy ? m_filterProxy->profilesModel()
                              : qobject_cast<ProfilesTableModel*>(model);
     m_verticalHeader->setProfilesModel(pm, m_filterProxy);
+    m_motion->setModels(pm, m_filterProxy);
+    m_motion->snap();
     if (pm) {
         connect(pm, &QAbstractItemModel::modelReset, this, &ProfilesTableView::updatePinnedIndicator);
         connect(pm, &ProfilesTableModel::pinnedCountChanged, this, &ProfilesTableView::updatePinnedIndicator);
@@ -192,6 +284,21 @@ void ProfilesTableView::updatePinnedIndicator() {
     }
 }
 
+void ProfilesTableView::applyLook() {
+    m_motion->snap();
+}
+
+void ProfilesTableView::paintEvent(QPaintEvent *event) {
+    QElapsedTimer timer;
+    timer.start();
+    QTableView::paintEvent(event);
+    if (m_motion) m_motion->notePaint(event->region(), timer.nsecsElapsed());
+    if (m_motion && m_motion->locating()) {
+        QPainter painter(viewport());
+        m_motion->paintLocate(&painter);
+    }
+}
+
 int ProfilesTableView::firstVisibleRow() {
     QRect rect = this->viewport()->rect();
 
@@ -204,7 +311,57 @@ int ProfilesTableView::firstVisibleRow() {
 }
 
 
+void ProfilesTableView::ensureCurrentRowSelected() {
+    if (!model() || !selectionModel()) return;
+    QModelIndex idx = currentIndex();
+    if (!idx.isValid() && model()->rowCount() > 0) {
+        idx = model()->index(0, 0);
+        setCurrentIndex(idx);
+    }
+    if (idx.isValid() && !selectionModel()->isRowSelected(idx.row(), idx.parent())) {
+        selectRow(idx.row());
+    }
+}
+
+QPoint ProfilesTableView::contextMenuViewportPos() {
+    ensureCurrentRowSelected();
+    const QModelIndex idx = currentIndex();
+    if (idx.isValid()) {
+        scrollTo(idx);
+        const QRect rect = visualRect(idx);
+        if (rect.isValid()) {
+            return rect.center();
+        }
+    }
+    return viewport()->rect().center();
+}
+
+bool ProfilesTableView::event(QEvent *event) {
+    if (event->type() == QEvent::ShortcutOverride) {
+        const auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Menu
+            || (key->key() == Qt::Key_F10 && key->modifiers() == Qt::ShiftModifier)) {
+            event->accept();
+            return true;
+        }
+    } else if (event->type() == QEvent::ContextMenu) {
+        auto *contextEvent = static_cast<QContextMenuEvent *>(event);
+        if (contextEvent->reason() == QContextMenuEvent::Keyboard) {
+            emit customContextMenuRequested(contextMenuViewportPos());
+            contextEvent->accept();
+            return true;
+        }
+    }
+    return QTableView::event(event);
+}
+
 void ProfilesTableView::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Menu
+        || (event->key() == Qt::Key_F10 && event->modifiers() == Qt::ShiftModifier)) {
+        emit customContextMenuRequested(contextMenuViewportPos());
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape && selectionModel() && selectionModel()->hasSelection()) {
         clearSelection();
         selectionModel()->clearCurrentIndex();

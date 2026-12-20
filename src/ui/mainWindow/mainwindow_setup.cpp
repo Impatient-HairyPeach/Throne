@@ -40,6 +40,8 @@
 #include "include/ui/setting/dialog_compound_test.h"
 #include "include/ui/stats/dialog_traffic_stats.h"
 #include "include/ui/stats/RuntimeStatsWidget.h"
+#include "include/ui/widget/BusySpinner.hpp"
+#include "include/ui/widget/DataView.hpp"
 #include "include/ui/widget/LiveChart.h"
 #include "include/ui/widget/StartStopButton.hpp"
 
@@ -52,6 +54,7 @@
 
 #include "include/ui/utils/ProfilesTableFilterHeader.h"
 #include "include/ui/utils/ProfilesTableModel.h"
+#include "include/ui/utils/ProfilesTableMotion.h"
 #include "include/ui/utils/PaneMask.h"
 #include "include/ui/utils/ThemedIcon.hpp"
 
@@ -296,6 +299,16 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Carries profile names and the exit lookup service's answer; as AutoText a tag on the first line renders it all as HTML.
     ui->label_running->setTextFormat(Qt::PlainText);
     ui->label_running->installEventFilter(this);
+    ui->label_running->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ui->label_running, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        if (runningSnapshot() == nullptr) return;
+        QMenu menu(this);
+        menu.addAction(ui->actionGo_to_Running_Profile);
+        menu.exec(ui->label_running->mapToGlobal(pos));
+    });
+    connect(ui->actionGo_to_Running_Profile, &QAction::triggered, this, [this] { show_running_profile(); });
+    m_statusSpinner = new BusySpinner(ui->label_running);
+    m_statusSpinner->hide();
     ui->label_inbound->installEventFilter(this);
     ui->splitter->installEventFilter(this);
     // Never from a mouse-press filter: off Windows Qt synthesizes the context-menu event after the press (#1642).
@@ -306,6 +319,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     auto btnFilter = new QToolButton(this);
     btnFilter->setIcon(ThemedIcon(QStringLiteral("funnel")));
     btnFilter->setToolTip(QString("%1 (%2)").arg(tr("Enable Filter"), QKeySequence(QKeySequence::Find).toString(QKeySequence::NativeText)));
+    btnFilter->setAccessibleName(tr("Filter profiles"));
     btnFilter->setShortcut(QKeySequence::Find);
     btnFilter->setCheckable(true);
     // Sits inside the tab strip: an ignored right-click here would propagate to the group menu.
@@ -313,7 +327,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(btnFilter, &QToolButton::toggled, static_cast<ProfilesTableFilterHeader*>(ui->profilesTableView->horizontalHeader()), &ProfilesTableFilterHeader::setFiltersVisible);
     connect(static_cast<ProfilesTableFilterHeader*>(ui->profilesTableView->horizontalHeader()), &ProfilesTableFilterHeader::closeRequested,
             btnFilter, [btnFilter] { btnFilter->setChecked(false); });
+    profileFilterButton = btnFilter;
+    connect(ui->actionGo_to_Group, &QAction::triggered, this, [this] { show_group_list(); });
     ui->tabWidget->setCornerWidget(btnFilter, Qt::TopRightCorner);
+    ui->tabWidget->tabBar()->installEventFilter(this);
+    setup_group_tab_scrolling();
     RegisterHotkey(false);
     auto last_size = Configs::dataManager->settingsRepo->mw_size.split("x");
     if (last_size.length() == 2) {
@@ -340,6 +358,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     applyTopBarMetrics();
 
     ui->menubar->setVisible(false);
+    ui->data_view->setAccessibleName(tr("Status"));
+    ui->profilesTableView->setAccessibleName(tr("Profiles"));
+    ui->tabWidget->setAccessibleName(tr("Profile Groups"));
+    ui->stats_widget->setAccessibleName(tr("Status and Logs"));
+    ui->connections->setAccessibleName(tr("Connections"));
+    ui->masterLogBrowser->setAccessibleName(tr("Logs"));
+    ui->logSearchEdit->setAccessibleName(tr("Search logs"));
+    ui->logSearchCase->setAccessibleName(tr("Match case"));
+    ui->logSearchRegex->setAccessibleName(tr("Regular expression"));
     ui->actionTraffic_Stats->setVisible(!Configs::dataManager->settingsRepo->disable_traffic_aggregation);
     ui->menu_open_dashboard->setVisible(Configs::dataManager->settingsRepo->core_box_api_port > 0);
     connect(ui->actionTraffic_Stats, &QAction::triggered, this, [=, this]() {
@@ -385,6 +412,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     }
 
     setupConnectionList();
+    int statsTabSlot = 0;
+    for (const auto &name : Configs::dataManager->settingsRepo->stats_tab_order) {
+        for (int from = statsTabSlot; from < ui->stats_widget->count(); ++from) {
+            if (ui->stats_widget->widget(from)->objectName() != name) continue;
+            ui->stats_widget->tabBar()->moveTab(from, statsTabSlot++);
+            break;
+        }
+    }
     ui->stats_widget->tabBar()->setCurrentIndex(Configs::dataManager->settingsRepo->stats_tab);
     connect(ui->stats_widget->tabBar(), &QTabBar::currentChanged, this, [=,this](int index)
     {
@@ -392,11 +427,21 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
         Configs::dataManager->settingsRepo->Save();
         syncConnectionViewState();
     });
+    connect(ui->stats_widget->tabBar(), &QTabBar::tabMoved, this, [this] {
+        auto *settings = Configs::dataManager->settingsRepo.get();
+        QStringList order;
+        for (int i = 0; i < ui->stats_widget->count(); ++i) order << ui->stats_widget->widget(i)->objectName();
+        settings->stats_tab_order = order;
+        // Moving the current tab shifts its index without a currentChanged.
+        settings->stats_tab = ui->stats_widget->currentIndex();
+        settings->Save();
+    });
     syncConnectionViewState();
 
     setupTrafficGraph();
 
     runtimeStatsWidget = new RuntimeStatsWidget(this);
+    connect(runtimeStatsWidget, &RuntimeStatsWidget::runningProfileRequested, this, [this] { show_running_profile(); });
     auto* runtimeScroll = new QScrollArea(this);
     runtimeScroll->setFrameShape(QFrame::NoFrame);
     runtimeScroll->setWidgetResizable(true);
@@ -421,6 +466,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     });
     // A reset clears the selection without selectionChanged.
     connect(profilesFilterModel, &QAbstractItemModel::modelReset, this, &MainWindow::refresh_action_states);
+    // Direct only: the signal's types are unregistered.
+    connect(host->connection(), &Engine::ConnectionManager::startDispatching, this, [this](quint64, int profileId) {
+        ui->profilesTableView->motion()->startDispatched(profileId);
+    }, Qt::DirectConnection);
     ui->profilesTableView->rowDropped = [this](int from, int target, bool below)
     {
         // A drop position in a filtered list says nothing about the group's real order.
@@ -755,10 +804,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(filterHeader, &ProfilesTableFilterHeader::focusTableRequested, this,
             [this](bool selectFirst) { focusProfilesTable(selectFirst); });
 
-    connect(Subscription::updater(), &Subscription::GroupUpdater::asyncUpdateCallback, this, [this](int gid) {
-        if (gid >= 0) updateTabToolTip(gid);
-    });
-
     this->refresh_groups();
 
     tray = new TrayIcon(this);
@@ -954,7 +999,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     addAction(ui->menu_stop_testing);
     connect(ui->menu_stop_testing, &QAction::triggered, this, [this]() {
         ui->menu_stop_testing->setEnabled(false);
-        dataViewHtmlGenerator_.markTestsStopping();
+        dataViewGenerator_.markTestsStopping();
         UpdateDataView(true);
         // StopTests is a blocking RPC.
         runOnNewThread([runner = tests()] { runner->stop(); });
@@ -1047,19 +1092,25 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     if (!Configs::dataManager->settingsRepo->flag_tray) show();
     else if (tray->isVisible()) HideWindow(this);
 
-    ui->data_view->setStyleSheet("background: transparent; border: none;");
-
-    ui->data_view->setOpenLinks(false);
-    ui->data_view->setOpenExternalLinks(false);
-    connect(ui->data_view, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
-        const auto action = url.toString();
-        if (action == QLatin1String(DataViewHtmlGenerator::RestartActionUrl)) {
+    connect(ui->data_view, &DataView::actionTriggered, this, [this](const QString& action) {
+        if (action == QLatin1String(DataViewGenerator::RestartActionUrl)) {
             connection()->applyPendingRestart();
-        } else if (action == QLatin1String(DataViewHtmlGenerator::DismissRestartActionUrl)) {
+        } else if (action == QLatin1String(DataViewGenerator::DismissRestartActionUrl)) {
             connection()->clearRestartNeeded();
-        } else if (action == QLatin1String(DataViewHtmlGenerator::StopTestsActionUrl)) {
+        } else if (action == QLatin1String(DataViewGenerator::StopTestsActionUrl)) {
             ui->menu_stop_testing->trigger();
+        } else if (action.startsWith(QLatin1String(DataViewGenerator::ShowProfileActionPrefix))) {
+            bool ok = false;
+            const int id = action.mid(qsizetype(qstrlen(DataViewGenerator::ShowProfileActionPrefix))).toInt(&ok);
+            if (ok) show_profile(id);
         }
+    });
+    m_testSummaryTimer = new QTimer(this);
+    m_testSummaryTimer->setSingleShot(true);
+    m_testSummaryTimer->setInterval(3000);
+    connect(m_testSummaryTimer, &QTimer::timeout, this, [this] {
+        dataViewGenerator_.clearTestSummary();
+        UpdateDataView(true);
     });
 
     refresh_action_states();
