@@ -631,7 +631,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - pack
-    if: github.event.inputs.publish == 'p' || github.event.inputs.publish == 'r'
+    if: github.repository == 'throneproj/Throne' && (github.event.inputs.publish == 'p' || github.event.inputs.publish == 'r')
     permissions:
       contents: read
       packages: write
@@ -855,7 +855,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - publish
-    if: github.event.inputs.publish == 'r'
+    if: github.repository == 'throneproj/Throne' && github.event.inputs.publish == 'r'
     permissions:
       contents: read
     steps:
@@ -885,7 +885,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - publish
-    if: github.event.inputs.publish == 'r'
+    if: github.repository == 'throneproj/Throne' && github.event.inputs.publish == 'r'
     permissions:
       contents: read
     steps:
@@ -942,7 +942,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - publish
-    if: github.event.inputs.publish == 'r'
+    if: github.repository == 'throneproj/Throne' && github.event.inputs.publish == 'r'
     permissions:
       contents: read
       pages: write

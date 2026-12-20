@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
@@ -26,7 +27,25 @@ jobs:
           git fetch upstream dev
           if git merge-base --is-ancestor upstream/dev HEAD; then
             echo "Already up to date with throneproj/Throne@dev."
+          else
+            git merge --no-edit upstream/dev
+            git push origin HEAD:dev
+          fi
+
+      - name: Trigger release build if upstream published a new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_TAG=$(gh api repos/throneproj/Throne/releases/latest --jq '.tag_name' 2>/dev/null || true)
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "No upstream latest release found."
             exit 0
           fi
-          git merge --no-edit upstream/dev
-          git push origin HEAD:dev
+          echo "Upstream latest release: $UPSTREAM_TAG"
+          if gh release view "$UPSTREAM_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $UPSTREAM_TAG already exists in ${{ github.repository }}."
+            exit 0
+          fi
+          echo "Triggering build.yml to publish $UPSTREAM_TAG..."
+          gh workflow run build.yml -R "${{ github.repository }}" --ref dev -f tag="$UPSTREAM_TAG" -f publish=r
