@@ -97,7 +97,6 @@ namespace RouteEditor {
 
             ProfileCache next;
             for (const auto& [id, name] : Configs::dataManager->profilesRepo->GetAllProfileIDNameMapped()) next.names.insert(id, displayName(id, name));
-            // Allow AutoSelector (Auto / Balancer) profiles to be selected as route rule outbounds.
             for (const int groupId : Configs::dataManager->groupsRepo->GetGroupsTabOrder()) {
                 const auto group = Configs::dataManager->groupsRepo->GetGroup(groupId);
                 if (group == nullptr) continue;
